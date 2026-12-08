@@ -1,6 +1,6 @@
 'use strict';
 // Version: raise the middle number with every change to the app.
-const APP_VERSION = '1.24.0';
+const APP_VERSION = '1.25.0';
 // Groove for iPhone: a home screen web app. Songs, covers and settings live on the phone (IndexedDB).
 // Library format matches desktop Groove's Export Library zip, so libraries move both ways.
 
@@ -127,6 +127,7 @@ const DB = {
   put(s, k, v) { return this.req(s, 'readwrite', (o) => o.put(v, k)); },
   del(s, k) { return this.req(s, 'readwrite', (o) => o.delete(k)); },
   clear(s) { return this.req(s, 'readwrite', (o) => o.clear()); },
+  keys(s) { return this.req(s, 'readonly', (o) => o.getAllKeys()); },
   all(s) {
     return new Promise((res, rej) => {
       const out = new Map(); const t = this.db.transaction(s, 'readonly');
@@ -146,7 +147,20 @@ function emptyLibrary() {
 let L = emptyLibrary();
 const urls = new Map(); // covers key -> object URL
 function coverUrl(key) { return urls.get(key) || ''; }
-function setCover(key, blob) { const old = urls.get(key); if (old) URL.revokeObjectURL(old); if (blob) urls.set(key, URL.createObjectURL(blob)); else urls.delete(key); }
+// Full-size song covers ("c:") are only kept in memory for the song in Now Playing: holding all of
+// them made iOS close Groove in the background more often (it then reloads when reopened).
+function setCover(key, blob) {
+  const old = urls.get(key); if (old) URL.revokeObjectURL(old);
+  if (blob && !(key.startsWith('c:') && key !== 'c:' + P.cur)) urls.set(key, URL.createObjectURL(blob)); else urls.delete(key);
+}
+let fullLoading = '';
+async function loadFullCover(id) {
+  if (fullLoading === id) return;
+  fullLoading = id;
+  for (const k of [...urls.keys()]) if (k.startsWith('c:') && k !== 'c:' + id) setCover(k, null);
+  try { const b = await DB.get('covers', 'c:' + id); if (b && P.cur === id) { setCover('c:' + id, b); if (V.tab === 'now') drawNow(); } } catch (e) {}
+  fullLoading = '';
+}
 let saveT = 0;
 function save(now) {
   clearTimeout(saveT);
@@ -508,7 +522,7 @@ for (const el of players) {
 }
 let pendingSeek = null;
 function saveState(now) {
-  L.state = { songId: P.cur, pos: audio.currentTime || 0, queue: P.queue, ctx: P.ctx, shuffle: P.shuffle, loop: P.loop };
+  L.state = { songId: P.cur, pos: audio.currentTime || 0, queue: P.queue, ctx: P.ctx, shuffle: P.shuffle, loop: P.loop, playing: !!P.cur && !audio.paused, tab: V.tab };
   save(now);
 }
 document.addEventListener('visibilitychange', () => {
@@ -517,6 +531,23 @@ document.addEventListener('visibilitychange', () => {
   updateNow();
 });
 window.addEventListener('pagehide', () => saveState(true));
+// Put Now Playing back after iOS reloaded Groove (see start). The song comes back at the same spot;
+// it keeps playing if iOS allows it, otherwise it waits paused for a tap on play.
+async function restoreState(st) {
+  P.queue = (st.queue || []).filter((id) => songById(id));
+  if (!P.queue.includes(st.songId)) P.queue.unshift(st.songId);
+  P.ctx = st.ctx || { type: 'library', id: null, name: 'Library' };
+  P.shuffle = !!st.shuffle; P.loop = !!st.loop;
+  P.cur = st.songId; P.played = [st.songId]; P.history = [];
+  P.upcoming = pickUpcoming();
+  audio.loop = P.loop;
+  show(TABS.includes(st.tab) ? st.tab : 'now');
+  try { pendingSeek = st.pos || 0; await srcFor(audio, st.songId); audio.load(); } catch (e) { P.cur = null; show('library'); return; }
+  setMeta(songById(st.songId));
+  onTrackChange();
+  if (st.playing) { const p = audio.play(); if (p) p.catch(() => {}); }
+  setTimeout(preloadNext, 1200);
+}
 
 // ---------- UI state ----------
 const V = { tab: 'library', plId: null, stats: false, q: '' };
@@ -726,7 +757,8 @@ function drawNow() {
     p.innerHTML = '<div class="np-empty">' + I.noteBig + '<div style="color:var(--text);font-size:18px;font-weight:600;margin-top:10px">Nothing playing</div><div>Pick a song in your Library.</div></div>';
     return;
   }
-  const u = coverUrl('c:' + s.id);
+  let u = coverUrl('c:' + s.id);
+  if (!u && s.hasCover) { u = coverUrl('ct:' + s.id); loadFullCover(s.id); }
   p.innerHTML = '<div class="np-top"><div style="width:44px"></div><div class="np-from"><div class="k">Playing from</div><div class="v">' + esc(P.ctx.name || 'Library') + '</div></div>' +
     '<button class="icon-btn lg cloudy" data-act="np-more" aria-label="More options">' + I.dots + '</button></div>' +
     '<div class="np-cover' + (u ? ' has' : '') + '"' + (u ? ' style="background-image:url(\'' + u + '\')"' : '') + '>' + I.noteBig + '</div>' +
@@ -1461,11 +1493,17 @@ function refreshAll() {
   const saved = await DB.get('meta', 'library');
   if (saved) L = Object.assign(emptyLibrary(), saved, { settings: Object.assign(emptyLibrary().settings, saved.settings || {}) });
   if (L.appVersion !== APP_VERSION) { L.appVersion = APP_VERSION; L.versionSince = Date.now(); save(true); }
-  const covers = await DB.all('covers');
-  for (const [k, b] of covers) if (k.startsWith('ct:') || k.startsWith('p:') || k.startsWith('t:') || k.startsWith('c:')) setCover(k, b);
+  // thumbnails, playlist covers and theme pictures; full-size song covers load when shown
+  for (const k of await DB.keys('covers')) if (k.startsWith('ct:') || k.startsWith('p:') || k.startsWith('t:')) setCover(k, await DB.get('covers', k));
   applyTheme();
-  // each launch starts fresh: nothing in Now Playing until you pick a song
+  // Each launch starts fresh (nothing in Now Playing), except when iOS closed Groove in the background
+  // and reloads it on return: then put back the song, spot, list and tab. iOS keeps sessionStorage
+  // across that reload but clears it when Groove is swiped away, which tells the two apart.
+  let reloaded = false;
+  try { reloaded = sessionStorage.getItem('groove-open') === '1'; sessionStorage.setItem('groove-open', '1'); } catch (e) {}
+  const st = L.state;
   L.state = null;
-  show('library');
+  if (reloaded && st && songById(st.songId)) await restoreState(st);
+  else show('library');
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 })();
