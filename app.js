@@ -1,6 +1,6 @@
 'use strict';
 // Version: raise the middle number with every change to the app.
-const APP_VERSION = '1.25.0';
+const APP_VERSION = '1.26.0';
 // Groove for iPhone: a home screen web app. Songs, covers and settings live on the phone (IndexedDB).
 // Library format matches desktop Groove's Export Library zip, so libraries move both ways.
 
@@ -545,8 +545,20 @@ async function restoreState(st) {
   try { pendingSeek = st.pos || 0; await srcFor(audio, st.songId); audio.load(); } catch (e) { P.cur = null; show('library'); return; }
   setMeta(songById(st.songId));
   onTrackChange();
-  if (st.playing) { const p = audio.play(); if (p) p.catch(() => {}); }
+  if (st.playing) { const p = audio.play(); if (p) p.catch(armResumeOnTap); }
   setTimeout(preloadNext, 1200);
+}
+// iOS won't start sound by itself after a reload, so the first tap anywhere resumes the song.
+// A tap on play/pause (or the playing song's row) only resumes, instead of resuming and pausing again.
+function armResumeOnTap() {
+  const go = (e) => {
+    document.removeEventListener('click', go, true);
+    if (!P.cur || !audio.paused) return;
+    resumeNow(); setTimeout(unlockSpare, 600);
+    const t = e.target.closest && e.target.closest('[data-act="play"], #mini-play, .song');
+    if (t && (!t.classList.contains('song') || t.dataset.id === P.cur)) { e.stopPropagation(); e.preventDefault(); }
+  };
+  document.addEventListener('click', go, true);
 }
 
 // ---------- UI state ----------
